@@ -716,6 +716,15 @@ pub unsafe fn poll(hwnd: HWND) {
         (*ptr).dispatching = false;
     }
 }
+pub unsafe fn class_list_open(hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return false;
+        }
+        let job = control(hwnd, JOB);
+        !job.is_null() && send(job, CB_GETDROPPEDSTATE, 0, 0) != 0
+    }
+}
 pub unsafe fn progress(hwnd: HWND) -> Option<Progress> {
     unsafe {
         if IsWindow(hwnd) == 0 {

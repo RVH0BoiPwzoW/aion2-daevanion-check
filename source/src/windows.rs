@@ -574,8 +574,12 @@ impl App {
                 .take(120)
                 .chain(Some(0))
                 .collect::<Vec<_>>();
-            self.tray.szTip.fill(0);
-            self.tray.szTip[..tip.len()].copy_from_slice(&tip);
+            let mut value = [0; 128];
+            value[..tip.len()].copy_from_slice(&tip);
+            if self.tray.szTip == value {
+                return;
+            }
+            self.tray.szTip = value;
             self.tray.uFlags = NIF_TIP;
             Shell_NotifyIconW(NIM_MODIFY, &self.tray);
         }
@@ -649,6 +653,11 @@ impl App {
     }
     unsafe fn refresh(&mut self, state: &model::State) -> Result<(), String> {
         unsafe {
+            // Leave transient combo popups and their owner/sibling window order alone.
+            // The first tick after selection renders the latest received state.
+            if dialog::class_list_open(self.form) {
+                return Ok(());
+            }
             let bounds = rect(self.hwnd);
             let c = client(self.hwnd);
             let (w, h) = (c.right, c.bottom);
@@ -741,15 +750,25 @@ impl App {
                 surface.present(self.board, bounds.left + edge, bounds.top + top)?;
                 self.board_key = Some(key);
             } else {
-                SetWindowPos(
-                    self.board,
-                    HWND_TOPMOST,
-                    bounds.left + edge,
-                    bounds.top + top,
-                    bw,
-                    bh,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                let current = rect(self.board);
+                if current.left != bounds.left + edge
+                    || current.top != bounds.top + top
+                    || current.right - current.left != bw
+                    || current.bottom - current.top != bh
+                {
+                    SetWindowPos(
+                        self.board,
+                        null_mut(),
+                        bounds.left + edge,
+                        bounds.top + top,
+                        bw,
+                        bh,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+                if IsWindowVisible(self.board) == 0 {
+                    ShowWindow(self.board, SW_SHOWNOACTIVATE);
+                }
             }
             let status = if !self.target_error.is_empty() {
                 self.target_error.clone()
