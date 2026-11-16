@@ -92,9 +92,11 @@ pub fn decode(bytes: &[u8], db: &Database) -> Result<LoginInfo, String> {
     for b in &mut flags {
         *b = r.byte()?;
     }
-    if flags[0] & 0x5f != 0x5f {
-        return Err("미확인 로그인 필드 마스크".into());
-    }
+    // 첫 바이트의 필수 비트 의미는 확정되지 않아 사용자 요청으로 검사를 유보한다.
+    // 나머지 구조 검증과 아래 flags[3]의 후행 목록 분기는 유지한다.
+    // if flags[0] & 0x5f != 0x5f {
+    //     return Err("미확인 로그인 필드 마스크".into());
+    // }
     let len = r.count(71)?;
     if len < 2 {
         return Err("캐릭터 이름 길이 오류".into());
