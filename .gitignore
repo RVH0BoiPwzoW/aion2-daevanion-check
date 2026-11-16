@@ -1,0 +1,9 @@
+*.exe
+*.dll
+*.pdb
+*.zip
+/dist/
+/settings.json
+/error.log
+
+/source/target/

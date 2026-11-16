@@ -1,0 +1,212 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - name: Check out exact source commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read release version from committed source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $taskSource = Get-Content -LiteralPath source/Cargo.toml -Raw
+          $taskVersions = [regex]::Matches($taskSource, '(?m)^version = "((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))"\s*$')
+          if ($taskVersions.Count -ne 1) { throw 'Expected one package version in the form 1.0.0' }
+          $taskVersion = $taskVersions[0].Groups[1].Value
+          $taskManifest = [xml](Get-Content -LiteralPath source/app.manifest -Raw)
+          if ([Version]$taskManifest.assembly.assemblyIdentity.version -ne [Version]($taskVersion + '.0')) {
+            throw 'Source and manifest versions must match'
+          }
+          if ($env:SOURCE_SHA -notmatch '^[a-f0-9]{40}$') { throw 'Invalid source commit' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, 'RELEASE_VERSION=' + $taskVersion + "`n", [Text.UTF8Encoding]::new($false))
+
+      - name: Set up pinned Rust toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & rustup toolchain install 1.99.1 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "RUSTUP_TOOLCHAIN=1.99.1`n", [Text.UTF8Encoding]::new($false))
+
+      - name: Check whether this version needs a release
+        id: release_check
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $taskTag = 'v' + $env:RELEASE_VERSION
+          $taskHeaders = @{
+            Authorization = 'Bearer ' + $env:GH_TOKEN
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $taskLookup = Invoke-WebRequest -Uri "$env:GITHUB_API_URL/repos/$env:GH_REPO/git/ref/tags/$taskTag" -Headers $taskHeaders -SkipHttpErrorCheck
+          switch ([int]$taskLookup.StatusCode) {
+            200 { $taskPublish = 'false'; Write-Host "Tag $taskTag already exists; building an artifact without replacing the release" }
+            404 { $taskPublish = 'true'; Write-Host "New version $taskTag will be released after verification" }
+            default { throw "Could not check tag availability (HTTP $($taskLookup.StatusCode))" }
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, 'publish=' + $taskPublish + "`n", [Text.UTF8Encoding]::new($false))
+
+      - name: Build and package committed source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $taskRoot = (Get-Location).Path
+          & ./source/build.ps1
+          $taskExe = Join-Path $taskRoot 'daevanion_check.exe'
+          $taskPe = [IO.File]::ReadAllBytes($taskExe)
+          $taskHeader = [BitConverter]::ToInt32($taskPe, 0x3c)
+          if ([BitConverter]::ToUInt32($taskPe, $taskHeader) -ne 0x4550 -or [BitConverter]::ToUInt16($taskPe, $taskHeader + 4) -ne 0x8664 -or [BitConverter]::ToUInt16($taskPe, $taskHeader + 24) -ne 0x20b) { throw 'Expected a native Windows x64 executable' }
+          if ([BitConverter]::ToUInt32($taskPe, $taskHeader + 24 + 112 + 14 * 8) -ne 0) { throw 'Unexpected .NET runtime dependency' }
+          $taskOptional = $taskHeader + 24
+          $taskSectionCount = [BitConverter]::ToUInt16($taskPe, $taskHeader + 6)
+          $taskSectionStart = $taskOptional + [BitConverter]::ToUInt16($taskPe, $taskHeader + 20)
+          function Resolve-Rva([uint32]$taskRva) {
+            for ($taskIndex = 0; $taskIndex -lt $taskSectionCount; $taskIndex++) {
+              $taskSection = $taskSectionStart + $taskIndex * 40
+              $taskVirtual = [BitConverter]::ToUInt32($taskPe, $taskSection + 12)
+              $taskSize = [Math]::Max([BitConverter]::ToUInt32($taskPe, $taskSection + 8), [BitConverter]::ToUInt32($taskPe, $taskSection + 16))
+              if ($taskRva -ge $taskVirtual -and $taskRva -lt $taskVirtual + $taskSize) {
+                return [int]($taskRva - $taskVirtual + [BitConverter]::ToUInt32($taskPe, $taskSection + 20))
+              }
+            }
+            throw 'Invalid executable section RVA'
+          }
+          $taskImport = Resolve-Rva ([BitConverter]::ToUInt32($taskPe, $taskOptional + 120))
+          while ([BitConverter]::ToUInt32($taskPe, $taskImport + 12) -ne 0) {
+            $taskNameAt = Resolve-Rva ([BitConverter]::ToUInt32($taskPe, $taskImport + 12))
+            $taskEnd = $taskNameAt
+            while ($taskPe[$taskEnd] -ne 0) { $taskEnd++ }
+            $taskDll = [Text.Encoding]::ASCII.GetString($taskPe, $taskNameAt, $taskEnd - $taskNameAt)
+            if ($taskDll -match '^(vcruntime.*|msvcp.*|coreclr|clr|mscoree|hostfxr|hostpolicy)\.dll$') { throw "Unexpected installable runtime dependency: $taskDll" }
+            $taskImport += 20
+          }
+          $taskStage = Join-Path $taskRoot 'dist/daevanion_check'
+          if (Test-Path -LiteralPath $taskStage) { throw 'Packaging requires a clean output directory' }
+          $taskFiles = @(
+            'daevanion_check.exe', 'README.md', 'LICENSE.txt'
+          )
+          foreach ($taskRelative in $taskFiles) {
+            $taskDestination = Join-Path $taskStage $taskRelative
+            New-Item -ItemType Directory -Path (Split-Path -Parent $taskDestination) -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $taskRoot $taskRelative) -Destination $taskDestination
+          }
+          $taskZipName = 'daevanion_check-' + $env:RELEASE_VERSION + '.zip'
+          $taskZip = Join-Path (Join-Path $taskRoot 'dist') $taskZipName
+          Compress-Archive -LiteralPath $taskStage -DestinationPath $taskZip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $taskArchive = [IO.Compression.ZipFile]::OpenRead($taskZip)
+          try {
+            $taskEntries = @($taskArchive.Entries | Where-Object { -not $_.FullName.EndsWith('/') })
+            if ($taskEntries.Count -ne $taskFiles.Count) { throw 'Unexpected ZIP contents' }
+            foreach ($taskRelative in $taskFiles) {
+              $taskEntry = $taskArchive.GetEntry('daevanion_check/' + $taskRelative)
+              if ($null -eq $taskEntry) { throw "Missing ZIP entry: $taskRelative" }
+              $taskStream = $taskEntry.Open()
+              $taskHasher = [Security.Cryptography.SHA256]::Create()
+              try { $taskDigest = [BitConverter]::ToString($taskHasher.ComputeHash($taskStream)).Replace('-', '').ToLowerInvariant() }
+              finally { $taskStream.Dispose(); $taskHasher.Dispose() }
+              if ($taskDigest -ne (Get-FileHash -LiteralPath (Join-Path $taskRoot $taskRelative) -Algorithm SHA256).Hash.ToLowerInvariant()) {
+                throw "ZIP content differs from build input: $taskRelative"
+              }
+            }
+          } finally { $taskArchive.Dispose() }
+          $taskZipHash = (Get-FileHash -LiteralPath $taskZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $taskExeHash = (Get-FileHash -LiteralPath $taskExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $taskChecksums = $taskZipHash + '  ' + $taskZipName + "`n" + $taskExeHash + "  daevanion_check.exe`n"
+          [IO.File]::WriteAllText((Join-Path $taskRoot 'dist/SHA256SUMS.txt'), $taskChecksums, [Text.UTF8Encoding]::new($false))
+          $taskNotes = @'
+          Daevanion Check @VERSION@
+
+          Windows x64 / Npcap 필요.
+
+          - [소스 커밋](https://github.com/@REPO@/commit/@SHA@)
+          - [GitHub Actions 빌드 기록](https://github.com/@REPO@/actions/runs/@RUN@)
+          - 라이선스: 0BSD
+
+          빌드 출처 검증:
+          ```powershell
+          gh attestation verify daevanion_check-@VERSION@.zip --repo @REPO@ --source-digest @SHA@ --deny-self-hosted-runners
+          ```
+
+          SHA256SUMS.txt에는 ZIP과 그 안의 daevanion_check.exe 해시가 들어 있습니다.
+          '@
+          $taskNotes = $taskNotes.Replace('@VERSION@', $env:RELEASE_VERSION).Replace('@REPO@', $env:GH_REPO).Replace('@SHA@', $env:SOURCE_SHA).Replace('@RUN@', $env:GITHUB_RUN_ID)
+          [IO.File]::WriteAllText((Join-Path $taskRoot 'dist/release-notes.md'), $taskNotes, [Text.UTF8Encoding]::new($false))
+
+      - name: Attest ZIP and executable provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            dist/daevanion_check-${{ env.RELEASE_VERSION }}.zip
+            daevanion_check.exe
+          create-storage-record: false
+
+      - name: Verify provenance before publishing
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $taskZip = 'dist/daevanion_check-' + $env:RELEASE_VERSION + '.zip'
+          & gh attestation verify $taskZip --repo $env:GH_REPO --source-digest $env:SOURCE_SHA --deny-self-hosted-runners
+          if ($LASTEXITCODE -ne 0) { throw 'ZIP provenance verification failed' }
+          & gh attestation verify daevanion_check.exe --repo $env:GH_REPO --source-digest $env:SOURCE_SHA --deny-self-hosted-runners
+          if ($LASTEXITCODE -ne 0) { throw 'Executable provenance verification failed' }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: daevanion_check-${{ env.RELEASE_VERSION }}-${{ github.run_number }}
+          path: |
+            dist/daevanion_check-*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create draft, upload assets, then publish
+        if: steps.release_check.outputs.publish == 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $taskTag = 'v' + $env:RELEASE_VERSION
+          $taskZip = 'dist/daevanion_check-' + $env:RELEASE_VERSION + '.zip'
+          & gh release create $taskTag $taskZip dist/SHA256SUMS.txt --draft --target $env:SOURCE_SHA --title "Daevanion Check $env:RELEASE_VERSION" --notes-file dist/release-notes.md
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation failed' }
+          & gh release edit $taskTag --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed; inspect the existing draft before retrying' }
+
+      - name: Summarize build and release
+        env:
+          PUBLISH_RELEASE: ${{ steps.release_check.outputs.publish }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $taskSummary = "Version: $env:RELEASE_VERSION`n`nSource commit: $env:SOURCE_SHA`n`nDownload the ZIP from this run's Artifacts section (retained for 30 days).`n`n"
+          if ($env:PUBLISH_RELEASE -eq 'true') {
+            $taskSummary += "Release: https://github.com/$env:GH_REPO/releases/tag/v$env:RELEASE_VERSION`n"
+          } else {
+            $taskSummary += "This version already has a tag. The existing release was preserved; increase Cargo.toml and app.manifest together for a new release.`n"
+          }
+          [IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, $taskSummary, [Text.UTF8Encoding]::new($false))
