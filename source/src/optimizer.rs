@@ -172,7 +172,7 @@ impl Graph {
             .into_iter()
             .filter(|n| {
                 let s = n.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-                s != "회피" && s != "다단히트저항" && s != "막기관통,막기"
+                s != "회피" && s != "다단히트저항"
             })
             .collect()
     }
