@@ -256,7 +256,7 @@ impl Dialog {
             self.add(
                 LEFT,
                 "BUTTON",
-                "필수 특수 노드 (같은 이름의 모든 칸)",
+                "우선 적용할 특수 노드 (같은 이름의 모든 칸)",
                 BS_GROUPBOX as u32,
                 0,
             );
@@ -650,12 +650,8 @@ impl Dialog {
                     };
                     match input {
                         Ok(options) => {
-                            let validation =
-                                Graph::for_class(&self.db, options.class_id).and_then(|g| {
-                                    let mut o = options.clone();
-                                    o.available_points = 1000000;
-                                    g.prepare(&o).map(|_| ())
-                                });
+                            let validation = Graph::for_class(&self.db, options.class_id)
+                                .and_then(|g| g.prepare(&options));
                             if let Err(e) = validation {
                                 caption(self.hwnd, STATUS, &e)
                             } else {
@@ -689,11 +685,16 @@ pub unsafe fn poll(hwnd: HWND) {
             match outcome.result {
                 Ok(Some(result)) => {
                     caption(hwnd, SUMMARY, &describe(&d.db, &outcome.options, &result));
+                    let label = if result.missing_required == 0 {
+                        "계산 완료".to_string()
+                    } else {
+                        format!("임시 보드 · 체크한 칸 {}개 제외", result.missing_required)
+                    };
                     caption(
                         hwnd,
                         STATUS,
                         &format!(
-                            "계산 완료 · {}/{}포인트",
+                            "{label} · {}/{}포인트",
                             result.used_points, outcome.options.available_points
                         ),
                     );

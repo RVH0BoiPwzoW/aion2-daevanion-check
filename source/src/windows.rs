@@ -6,7 +6,7 @@ use daevanion_check::{
     calculation::Calculation,
     capture::{NpcapConfig, Runner},
     model::{self, Database},
-    optimizer::{self, BOARD_NAMES, Options, ResultSet},
+    optimizer::{self, BOARD_NAMES, Options},
     receiver::Receiver,
     settings::Settings,
 };
@@ -393,9 +393,14 @@ impl App {
                     {
                         match outcome.result {
                             Ok(Some(result)) => {
-                                self.set_targets(&outcome.options, &result);
+                                self.set_targets(&outcome.options, &result.node_ids);
+                                let label = if result.missing_required == 0 {
+                                    "자동 목표"
+                                } else {
+                                    "자동 임시 목표"
+                                };
                                 self.calculation_status = format!(
-                                    "자동 목표 · {}/{}포인트",
+                                    "{label} · {}/{}포인트",
                                     result.used_points, outcome.options.available_points
                                 )
                             }
@@ -416,14 +421,13 @@ impl App {
             }
         }
     }
-    fn set_targets(&mut self, options: &Options, result: &ResultSet) {
+    fn set_targets(&mut self, options: &Options, node_ids: &[u32]) {
         self.targets.clear();
         for order in 1..=5 {
             let board = optimizer::board_id(options.class_id, order);
             self.targets.insert(
                 board,
-                result
-                    .node_ids
+                node_ids
                     .iter()
                     .copied()
                     .filter(|id| self.db.nodes[id].board == board)
@@ -437,12 +441,10 @@ impl App {
     pub unsafe fn apply(&mut self, mut options: Options) -> Result<(), String> {
         unsafe {
             let graph = optimizer::Graph::for_class(&self.db, options.class_id)?;
-            let mut validation = options.clone();
-            validation.available_points = 1000000;
-            graph.prepare(&validation)?;
-            if let Some(ids) = &options.selected_node_ids {
-                let ids = ids.iter().copied().collect::<BTreeSet<_>>();
-                if ids.len() != options.selected_node_ids.as_ref().unwrap().len() {
+            let required = graph.prepare(&options)?;
+            if let Some(node_ids) = &options.selected_node_ids {
+                let ids = node_ids.iter().copied().collect::<BTreeSet<_>>();
+                if ids.len() != node_ids.len() {
                     return Err("계산된 목표에 중복된 칸이 있습니다.".into());
                 }
                 let selected = graph
@@ -455,18 +457,16 @@ impl App {
                 if selected.len() != ids.len() {
                     return Err("계산된 목표의 직업 또는 노드가 다릅니다.".into());
                 }
-                let required = graph.prepare(&options)?;
-                let cost = graph.verify(&selected, options.available_points as usize, &required)?;
-                self.set_targets(
-                    &options,
-                    &ResultSet {
-                        node_ids: ids.into_iter().collect(),
-                        used_points: cost as u32,
-                        common_counts: vec![],
-                    },
-                );
+                let cost =
+                    graph.verify(&selected, options.available_points as usize, &BTreeSet::new())?;
+                let label = if required.is_subset(&selected) {
+                    "수동 목표"
+                } else {
+                    "수동 임시 목표"
+                };
+                self.set_targets(&options, node_ids);
                 self.calculation_status =
-                    format!("수동 계산 목표 적용 · {}포인트", options.available_points);
+                    format!("{label} · {cost}/{}포인트", options.available_points);
             } else {
                 self.targets.clear();
                 self.target_options = None;
