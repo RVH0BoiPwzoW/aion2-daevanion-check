@@ -212,6 +212,11 @@ impl Graph {
         if required.iter().any(|&i| self.minimum[i] == usize::MAX / 4) {
             return Err("시작 칸에서 연결할 수 없는 필수 노드가 있습니다.".into());
         }
+        if required.iter().map(|&i| self.costs[i]).sum::<usize>()
+            > options.available_points as usize
+        {
+            return Err("필수 노드를 찍을 포인트가 부족합니다.".into());
+        }
         Ok(required)
     }
     pub fn connected(&self, selected: &BTreeSet<usize>) -> BTreeSet<usize> {
@@ -258,23 +263,20 @@ pub struct ResultSet {
     pub node_ids: Vec<u32>,
     pub used_points: u32,
     pub common_counts: Vec<u32>,
-    #[serde(default)]
-    pub missing_required: usize,
 }
 fn result(
     g: &Graph,
     selected: BTreeSet<usize>,
     budget: usize,
-    goals: Goals<'_>,
+    required: &BTreeSet<usize>,
     priority: &[String],
 ) -> Result<ResultSet, String> {
-    let used = g.verify(&selected, budget, goals.forced)?;
+    let used = g.verify(&selected, budget, required)?;
     let mut node_ids = selected.iter().map(|&i| g.nodes[i].id).collect::<Vec<_>>();
     node_ids.sort_unstable();
     Ok(ResultSet {
         node_ids,
         used_points: used as u32,
-        missing_required: goals.checked.difference(&selected).count(),
         common_counts: priority
             .iter()
             .map(|name| {
@@ -513,41 +515,15 @@ fn canceled(cancel: &AtomicBool) -> Result<(), String> {
         Ok(())
     }
 }
-#[derive(Clone, Copy)]
-struct Goals<'a> {
-    forced: &'a BTreeSet<usize>,
-    checked: &'a BTreeSet<usize>,
-}
 pub fn solve(
     g: &Graph,
     budget: usize,
     required: &BTreeSet<usize>,
     priority: &[String],
     cancel: &AtomicBool,
-    progress: impl FnMut(usize, usize, usize),
-) -> Result<Option<ResultSet>, String> {
-    solve_goals(
-        g,
-        budget,
-        Goals {
-            forced: required,
-            checked: required,
-        },
-        priority,
-        cancel,
-        progress,
-    )
-}
-fn solve_goals(
-    g: &Graph,
-    budget: usize,
-    goals: Goals<'_>,
-    priority: &[String],
-    cancel: &AtomicBool,
     mut progress: impl FnMut(usize, usize, usize),
 ) -> Result<Option<ResultSet>, String> {
     canceled(cancel)?;
-    let required = goals.forced;
     if required.iter().any(|&i| g.minimum[i] > budget)
         || required.iter().map(|&i| g.costs[i]).sum::<usize>() > budget
     {
@@ -556,13 +532,13 @@ fn solve_goals(
     let direct = (0..g.nodes.len())
         .filter(|i| {
             g.roots.contains(i)
-                || goals.checked.contains(i)
+                || required.contains(i)
                 || (budget > 0 && g.nodes[*i].grade == "Common")
         })
         .collect::<BTreeSet<_>>();
     if direct.iter().map(|&i| g.costs[i]).sum::<usize>() <= budget && g.connected(&direct) == direct
     {
-        return result(g, direct, budget, goals, priority).map(Some);
+        return result(g, direct, budget, required, priority).map(Some);
     }
     let boards = g.board_keys.iter().cloned().collect::<BTreeSet<_>>();
     let board_steps = boards
@@ -598,11 +574,6 @@ fn solve_goals(
             )
             .ok_or("우선순위 점수 범위 초과")?;
     }
-    // One extra checked node outweighs every possible combination of common nodes.
-    let preferred = goals.checked.difference(required).count() as u64;
-    radix
-        .checked_mul(preferred + 1)
-        .ok_or("우선순위 점수 범위 초과")?;
     let mut global = vec![Some(Global {
         score: 0,
         special: 0,
@@ -632,11 +603,8 @@ fn solve_goals(
             let i = step.node;
             let root = g.roots.contains(&i);
             let forced = root || required.contains(&i);
-            let checked = goals.checked.contains(&i);
-            let special = g.costs[i] > 0 && g.nodes[i].grade != "Common" && !checked;
-            let target = if checked && !forced {
-                radix
-            } else if g.nodes[i].grade == "Common" {
+            let special = g.costs[i] > 0 && g.nodes[i].grade != "Common" && !required.contains(&i);
+            let target = if g.nodes[i].grade == "Common" {
                 *places.get(&g.nodes[i].name).unwrap_or(&0)
             } else {
                 0
@@ -773,7 +741,7 @@ fn solve_goals(
         .filter(|(rank, _)| winner.mask[rank / 64] & (1u64 << (63 - rank % 64)) != 0)
         .map(|(_, i)| *i)
         .collect();
-    let result = result(g, chosen, budget, goals, priority)?;
+    let result = result(g, chosen, budget, required, priority)?;
     if result.used_points as usize != used {
         return Err("최적화 결과 검증에 실패했습니다.".into());
     }
@@ -783,29 +751,14 @@ pub fn calculate(
     db: &Database,
     options: &Options,
     cancel: &AtomicBool,
-    mut progress: impl FnMut(usize, usize, usize),
+    progress: impl FnMut(usize, usize, usize),
 ) -> Result<Option<ResultSet>, String> {
     let graph = Graph::for_class(db, options.class_id)?;
     let required = graph.prepare(options)?;
-    let budget = options.available_points as usize;
-    let full = solve(
+    solve(
         &graph,
-        budget,
+        options.available_points as usize,
         &required,
-        &options.common_priority,
-        cancel,
-        &mut progress,
-    )?;
-    if full.is_some() {
-        return Ok(full);
-    }
-    solve_goals(
-        &graph,
-        budget,
-        Goals {
-            forced: &BTreeSet::new(),
-            checked: &required,
-        },
         &options.common_priority,
         cancel,
         progress,
